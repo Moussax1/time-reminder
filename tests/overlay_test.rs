@@ -88,3 +88,57 @@ fn test_overlay_preview_lifecycle() {
     assert!(!overlay.is_visible());
     assert!(!overlay.is_animating());
 }
+
+#[test]
+fn test_validate_pixel_buffer_rejects_invalid_and_accepts_valid() {
+    use time_reminder::overlay::validate_pixel_buffer;
+    use time_reminder::renderer::PixelBuffer;
+
+    // Oversized data
+    let oversized = PixelBuffer {
+        width: 2,
+        height: 2,
+        data: vec![0; 5],
+    };
+    assert_eq!(validate_pixel_buffer(&oversized), None);
+
+    // Undersized data
+    let undersized = PixelBuffer {
+        width: 2,
+        height: 2,
+        data: vec![0; 3],
+    };
+    assert_eq!(validate_pixel_buffer(&undersized), None);
+
+    // Zero width or height
+    let zero_w = PixelBuffer {
+        width: 0,
+        height: 4,
+        data: Vec::new(),
+    };
+    let zero_h = PixelBuffer {
+        width: 4,
+        height: 0,
+        data: Vec::new(),
+    };
+    assert_eq!(validate_pixel_buffer(&zero_w), None);
+    assert_eq!(validate_pixel_buffer(&zero_h), None);
+
+    // Overflowing dimensions (usize::MAX and > i32::MAX)
+    let overflow_usize = PixelBuffer {
+        width: usize::MAX,
+        height: 2,
+        data: Vec::new(),
+    };
+    let over_i32 = PixelBuffer {
+        width: (i32::MAX as usize) + 1,
+        height: 1,
+        data: Vec::new(),
+    };
+    assert_eq!(validate_pixel_buffer(&overflow_usize), None);
+    assert_eq!(validate_pixel_buffer(&over_i32), None);
+
+    // Valid buffer
+    let valid = PixelBuffer::new(4, 3, 0xFF000000);
+    assert_eq!(validate_pixel_buffer(&valid), Some((4, 3, 4 * 3 * 4)));
+}

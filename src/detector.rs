@@ -241,6 +241,8 @@ pub struct SessionTracker {
     was_playing: bool,
     inactive_duration: Duration,
     game_pid: Option<u32>,
+    last_interval_secs: u64,
+    next_reminder_sec: u64,
 }
 
 impl SessionTracker {
@@ -250,6 +252,8 @@ impl SessionTracker {
             was_playing: false,
             inactive_duration: Duration::ZERO,
             game_pid: None,
+            last_interval_secs: 0,
+            next_reminder_sec: 0,
         }
     }
 
@@ -284,6 +288,33 @@ impl SessionTracker {
         }
     }
 
+    /// Returns `true` once when active session playtime crosses the next reminder boundary.
+    pub fn check_reminder(&mut self, interval_secs: u64) -> bool {
+        let elapsed_secs = self.elapsed.as_secs();
+        if interval_secs == 0 || !self.was_playing || elapsed_secs == 0 {
+            return false;
+        }
+
+        if self.next_reminder_sec == 0 {
+            self.last_interval_secs = interval_secs;
+            self.next_reminder_sec = interval_secs;
+        } else if self.last_interval_secs != interval_secs {
+            self.last_interval_secs = interval_secs;
+            self.next_reminder_sec = (elapsed_secs / interval_secs)
+                .saturating_add(1)
+                .saturating_mul(interval_secs);
+        }
+
+        if elapsed_secs >= self.next_reminder_sec {
+            self.next_reminder_sec = (elapsed_secs / interval_secs)
+                .saturating_add(1)
+                .saturating_mul(interval_secs);
+            return true;
+        }
+
+        false
+    }
+
     pub fn elapsed_playtime(&self) -> Duration {
         self.elapsed
     }
@@ -297,6 +328,8 @@ impl SessionTracker {
         self.was_playing = false;
         self.inactive_duration = Duration::ZERO;
         self.game_pid = None;
+        self.last_interval_secs = 0;
+        self.next_reminder_sec = 0;
     }
 }
 

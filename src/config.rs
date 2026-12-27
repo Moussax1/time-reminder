@@ -1,14 +1,19 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use windows::core::w;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
 };
 
-const RUN_KEY_SUBKEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const APP_REG_NAME: windows::core::PCWSTR = w!("TimeReminder");
+const RUN_KEY_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const APP_REG_NAME: &str = "TimeReminder";
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
@@ -40,44 +45,80 @@ impl Default for Config {
     }
 }
 
-pub fn set_run_on_startup(enable: bool) -> Result<(), String> {
-    // SAFETY: Modifies the HKCU Run registry key for the current user. Does not require UAC elevation.
-    // Handles are closed with RegCloseKey in all execution branches.
+pub fn set_run_on_startup_at(
+    subkey: &str,
+    value_name: &str,
+    exe_path: &Path,
+    enable: bool,
+) -> Result<(), String> {
+    let wide_subkey = to_wide_null(subkey);
+    let wide_name = to_wide_null(value_name);
+
+    // SAFETY: Modifies the specified HKCU registry key for the current user. Does not require UAC elevation.
+    // All wide strings are null-terminated and handles are closed with RegCloseKey in all execution branches.
     unsafe {
         let mut hkey = HKEY::default();
-        let res = RegCreateKeyW(HKEY_CURRENT_USER, RUN_KEY_SUBKEY, &mut hkey);
+        let res = RegCreateKeyW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide_subkey.as_ptr()),
+            &mut hkey,
+        );
         if res.is_err() {
             return Err("Failed to open or create HKCU Run registry key for writing".to_string());
         }
 
         if enable {
-            let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
             let formatted_path = format!("\"{}\"", exe_path.display());
-            let wide_val: Vec<u16> = formatted_path
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let wide_val = to_wide_null(&formatted_path);
             // SAFETY: wide_val is a valid null-terminated UTF-16 vector with length wide_val.len() * 2 bytes.
             let slice =
                 std::slice::from_raw_parts(wide_val.as_ptr() as *const u8, wide_val.len() * 2);
-            let set_res = RegSetValueExW(hkey, APP_REG_NAME, 0, REG_SZ, Some(slice));
+            let set_res =
+                RegSetValueExW(hkey, PCWSTR(wide_name.as_ptr()), 0, REG_SZ, Some(slice));
             let _ = RegCloseKey(hkey);
             if set_res.is_err() {
                 return Err("Failed to write to Run registry key".to_string());
             }
         } else {
-            let _ = RegDeleteValueW(hkey, APP_REG_NAME);
+            let del_res = RegDeleteValueW(hkey, PCWSTR(wide_name.as_ptr()));
             let _ = RegCloseKey(hkey);
+            if del_res != ERROR_SUCCESS && del_res != ERROR_FILE_NOT_FOUND {
+                return Err(format!(
+                    "Failed to delete Run registry value: {:?}",
+                    del_res
+                ));
+            }
         }
         Ok(())
     }
 }
 
-pub fn check_run_on_startup() -> bool {
-    // SAFETY: Reads value from HKCU Run key. Key handle is closed before returning.
+pub fn set_run_on_startup(enable: bool) -> Result<(), String> {
+    if enable {
+        let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
+        set_run_on_startup_at(RUN_KEY_SUBKEY, APP_REG_NAME, &exe_path, true)
+    } else {
+        set_run_on_startup_at(RUN_KEY_SUBKEY, APP_REG_NAME, Path::new(""), false)
+    }
+}
+
+pub fn check_run_on_startup_at(subkey: &str, value_name: &str) -> bool {
+    let wide_subkey = to_wide_null(subkey);
+    let wide_name = to_wide_null(value_name);
+
+    // SAFETY: Reads value from the specified HKCU key. All wide strings are null-terminated
+    // and the key handle is closed before returning.
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_SUBKEY, 0, KEY_READ, &mut hkey).is_err() {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide_subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
             return false;
         }
 
@@ -85,7 +126,7 @@ pub fn check_run_on_startup() -> bool {
         let mut data_len = 0u32;
         let query_res = RegQueryValueExW(
             hkey,
-            APP_REG_NAME,
+            PCWSTR(wide_name.as_ptr()),
             None,
             Some(&mut val_type),
             None,
@@ -96,15 +137,40 @@ pub fn check_run_on_startup() -> bool {
     }
 }
 
+pub fn check_run_on_startup() -> bool {
+    check_run_on_startup_at(RUN_KEY_SUBKEY, APP_REG_NAME)
+}
+
+fn backup_config_file(path: &Path) {
+    let mut bak_os = path.as_os_str().to_os_string();
+    bak_os.push(".bak");
+    let bak_path = std::path::PathBuf::from(bak_os);
+    let _ = fs::copy(path, &bak_path);
+}
+
 pub fn load_config<P: AsRef<Path>>(path: P) -> Config {
-    if let Ok(content) = fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<Config>(&content) {
-            return cfg;
+    let p = path.as_ref();
+    match fs::read_to_string(p) {
+        Ok(content) => {
+            let trimmed = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
+            if let Ok(cfg) = serde_json::from_str::<Config>(trimmed) {
+                return cfg;
+            }
+            backup_config_file(p);
+            Config::default()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let default = Config::default();
+            let _ = save_config(p, &default);
+            default
+        }
+        Err(_) => {
+            if p.exists() {
+                backup_config_file(p);
+            }
+            Config::default()
         }
     }
-    let default = Config::default();
-    let _ = save_config(&path, &default);
-    default
 }
 
 pub fn save_config<P: AsRef<Path>>(path: P, cfg: &Config) -> std::io::Result<()> {

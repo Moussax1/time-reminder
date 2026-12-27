@@ -108,6 +108,36 @@ fn request_close(hwnd: HWND, action: SettingsAction) {
     }
 }
 
+fn refresh_preview_hud() {
+    let taken = GLOBAL_SETTINGS_STATE.lock().ok().and_then(|mut guard| {
+        let state = guard.as_mut()?;
+        if state.closed {
+            return None;
+        }
+        let overlay = state.preview_overlay.take()?;
+        Some((overlay, state.config.clone(), state.session_str.clone()))
+    });
+
+    if let Some((mut overlay, cfg, session_str)) = taken {
+        update_preview_hud(&mut overlay, &cfg, &session_str);
+        let leftover = if let Ok(mut guard) = GLOBAL_SETTINGS_STATE.lock() {
+            if let Some(state) = guard.as_mut() {
+                if !state.closed && state.preview_overlay.is_none() {
+                    state.preview_overlay = Some(overlay);
+                    None
+                } else {
+                    Some(overlay)
+                }
+            } else {
+                Some(overlay)
+            }
+        } else {
+            Some(overlay)
+        };
+        drop(leftover);
+    }
+}
+
 unsafe extern "system" fn settings_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -171,7 +201,7 @@ unsafe extern "system" fn settings_wndproc(
                 return LRESULT(0);
             }
 
-            if let Ok(mut guard) = GLOBAL_SETTINGS_STATE.lock() {
+            let updated_cfg = if let Ok(mut guard) = GLOBAL_SETTINGS_STATE.lock() {
                 if let Some(state) = guard.as_mut() {
                     let mut needs_redraw = false;
 
@@ -224,12 +254,20 @@ unsafe extern "system" fn settings_wndproc(
                     }
 
                     if needs_redraw {
-                        render_and_update(hwnd, &state.config);
-                        if let Some(ref mut overlay) = state.preview_overlay {
-                            update_preview_hud(overlay, &state.config, &state.session_str);
-                        }
+                        Some(state.config.clone())
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+
+            if let Some(cfg) = updated_cfg {
+                render_and_update(hwnd, &cfg);
+                refresh_preview_hud();
             }
             LRESULT(0)
         }
@@ -314,13 +352,7 @@ unsafe extern "system" fn settings_wndproc(
             LRESULT(1)
         }
         WM_TIMER if wparam.0 == 200 => {
-            if let Ok(mut guard) = GLOBAL_SETTINGS_STATE.lock() {
-                if let Some(state) = guard.as_mut() {
-                    if let Some(ref mut overlay) = state.preview_overlay {
-                        update_preview_hud(overlay, &state.config, &state.session_str);
-                    }
-                }
-            }
+            refresh_preview_hud();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -469,6 +501,11 @@ pub fn render_settings_buffer(cfg: &Config) -> PixelBuffer {
 
 fn render_and_update(hwnd: HWND, cfg: &Config) {
     let buf = render_settings_buffer(cfg);
+    let Some((width_i32, height_i32, byte_len)) = crate::overlay::validate_pixel_buffer(&buf)
+    else {
+        return;
+    };
+
     // SAFETY: Allocates and paints a temporary 32-bit DIB section onto the layered window DC.
     // Screen DC and memory DC are properly released and deleted on all code paths.
     unsafe {
@@ -488,8 +525,8 @@ fn render_and_update(hwnd: HWND, cfg: &Config) {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: buf.width as i32,
-                biHeight: -(buf.height as i32),
+                biWidth: width_i32,
+                biHeight: -height_i32,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -513,20 +550,20 @@ fn render_and_update(hwnd: HWND, cfg: &Config) {
         };
 
         if !bits.is_null() {
-            // SAFETY: bits is allocated with size buf.width * buf.height * 4 by CreateDIBSection.
-            // buf.data is a contiguous vector matching these dimensions.
+            // SAFETY: validate_pixel_buffer verified byte_len == width_i32 * height_i32 * 4 == buf.data.len() * 4,
+            // matching the allocation returned by CreateDIBSection.
             std::ptr::copy_nonoverlapping(
                 buf.data.as_ptr() as *const u8,
                 bits as *mut u8,
-                buf.data.len() * 4,
+                byte_len,
             );
         }
 
         let old_bmp = SelectObject(mem_dc, bitmap);
         let pt_src = POINT { x: 0, y: 0 };
         let sz = SIZE {
-            cx: buf.width as i32,
-            cy: buf.height as i32,
+            cx: width_i32,
+            cy: height_i32,
         };
 
         let blend = windows::Win32::Graphics::Gdi::BLENDFUNCTION {
@@ -637,19 +674,6 @@ pub fn show_settings_dialog(
         }
     }
 
-    let preview = OverlayWindow::new(&current_cfg.position, 4).ok();
-
-    if let Ok(mut g) = GLOBAL_SETTINGS_STATE.lock() {
-        *g = Some(SettingsState {
-            config: current_cfg.clone(),
-            action: SettingsAction::Cancel,
-            closed: false,
-            opened_at: std::time::Instant::now(),
-            preview_overlay: preview,
-            session_str,
-        });
-    }
-
     // SAFETY: Initializes the modal settings GUI window, registers window class,
     // and pumps messages scoped to this window until dismissed.
     unsafe {
@@ -697,6 +721,18 @@ pub fn show_settings_dialog(
             _ => return SettingsAction::Cancel,
         };
 
+        let preview = OverlayWindow::new(&current_cfg.position, 4).ok();
+        if let Ok(mut g) = GLOBAL_SETTINGS_STATE.lock() {
+            *g = Some(SettingsState {
+                config: current_cfg.clone(),
+                action: SettingsAction::Cancel,
+                closed: false,
+                opened_at: std::time::Instant::now(),
+                preview_overlay: preview,
+                session_str,
+            });
+        }
+
         // Mask window region to clean rounded corners, eliminating any sharp corner artifacts
         let hrgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, 33, 33);
         if !hrgn.is_invalid() && SetWindowRgn(hwnd, hrgn, true) == 0 {
@@ -711,13 +747,7 @@ pub fn show_settings_dialog(
         let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
 
         // Update preview HUD on screen now that the settings window is foregrounded on the active monitor
-        if let Ok(mut g) = GLOBAL_SETTINGS_STATE.lock() {
-            if let Some(state) = g.as_mut() {
-                if let Some(ref mut overlay) = state.preview_overlay {
-                    update_preview_hud(overlay, &state.config, &state.session_str);
-                }
-            }
-        }
+        refresh_preview_hud();
 
         // 1-second timer to update clock display while settings window is open
         let _ = SetTimer(hwnd, 200, 1000, None);

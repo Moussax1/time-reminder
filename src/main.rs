@@ -109,6 +109,22 @@ fn trigger_time_reminder(overlay: &mut OverlayWindow, tracker: &SessionTracker, 
     overlay.trigger(&time_str, &ampm_str, &session_str);
 }
 
+fn apply_config(
+    config_path: &std::path::Path,
+    config: &Config,
+    overlay: Option<&mut OverlayWindow>,
+) {
+    if let Err(e) = save_config(config_path, config) {
+        eprintln!("[WARN] Failed to save config to {:?}: {}", config_path, e);
+    }
+    if let Err(e) = time_reminder::config::set_run_on_startup(config.run_on_startup) {
+        eprintln!("[WARN] Failed to update startup registry setting: {}", e);
+    }
+    if let Some(ov) = overlay {
+        ov.set_position(&config.position);
+    }
+}
+
 fn main() {
     // Ensure the daemon thread is attached to the interactive desktop (WinSta0\Default)
     // even when launched from Task Scheduler, startup scripts, or background processes.
@@ -195,13 +211,11 @@ fn main() {
     if args.iter().any(|a| a == "--settings") {
         match show_settings_dialog(&config, None) {
             SettingsAction::Save(new_cfg) => {
-                let _ = time_reminder::config::set_run_on_startup(new_cfg.run_on_startup);
-                let _ = save_config(&config_path, &new_cfg);
+                apply_config(&config_path, &new_cfg, None);
                 println!("Settings saved.");
             }
             SettingsAction::ResetSession(new_cfg) => {
-                let _ = time_reminder::config::set_run_on_startup(new_cfg.run_on_startup);
-                let _ = save_config(&config_path, &new_cfg);
+                apply_config(&config_path, &new_cfg, None);
                 println!("Settings saved and session timer reset.");
             }
             SettingsAction::ExitApp => {
@@ -295,8 +309,6 @@ fn main() {
         // 1-second background tick timer
         SetTimer(hwnd, 100, 1000, None);
 
-        let mut last_reminder_sec: u64 = 0;
-
         // Flash once on startup to show the player it's working!
         trigger_time_reminder(&mut overlay, &tracker, &config);
         overlay.update();
@@ -332,18 +344,10 @@ fn main() {
                     tracker.tick_with_pid(false, None, Duration::from_secs(1));
                 }
 
-                let elapsed_secs = tracker.elapsed_playtime().as_secs();
                 let interval_secs = (config.interval_minutes as u64) * 60;
 
                 // Check interval trigger (only when playing actively and interval reached)
-                if playing
-                    && is_active
-                    && interval_secs > 0
-                    && elapsed_secs > 0
-                    && elapsed_secs.is_multiple_of(interval_secs)
-                    && elapsed_secs != last_reminder_sec
-                {
-                    last_reminder_sec = elapsed_secs;
+                if playing && is_active && tracker.check_reminder(interval_secs) {
                     trigger_time_reminder(&mut overlay, &tracker, &config);
                 }
 
@@ -412,8 +416,7 @@ fn main() {
                     SettingsAction::Save(new_cfg) => {
                         let old_hotkey = config.hotkey.clone();
                         config = new_cfg;
-                        let _ = save_config(&config_path, &config);
-                        let _ = time_reminder::config::set_run_on_startup(config.run_on_startup);
+                        apply_config(&config_path, &config, Some(&mut overlay));
 
                         // If hotkey changed, update registration
                         if config.hotkey != old_hotkey {
@@ -430,12 +433,11 @@ fn main() {
                             );
                         }
 
-                        overlay.set_position(&config.position);
                         log_debug("Settings saved. OSD preview closed.");
                     }
                     SettingsAction::ResetSession(new_cfg) => {
                         config = new_cfg;
-                        let _ = save_config(&config_path, &config);
+                        apply_config(&config_path, &config, Some(&mut overlay));
                         log_debug("Session timer reset via Settings GUI.");
                         tracker.reset();
                         trigger_time_reminder(&mut overlay, &tracker, &config);

@@ -250,3 +250,76 @@ fn test_detect_game_fullscreen_filtered_signature() {
     let _ =
         time_reminder::detector::detect_game_fullscreen_filtered(&custom_ignored, &custom_games);
 }
+
+#[test]
+fn test_check_reminder_fires_again_after_reset() {
+    let mut tracker = time_reminder::detector::SessionTracker::new();
+    tracker.tick(true, Duration::from_secs(1799));
+    assert!(!tracker.check_reminder(1800));
+
+    tracker.tick(true, Duration::from_secs(1));
+    assert!(tracker.check_reminder(1800));
+    assert!(!tracker.check_reminder(1800));
+
+    // Reset clears reminder threshold state so the next session fires at 1800s again
+    tracker.reset();
+    tracker.tick(true, Duration::from_secs(1799));
+    assert!(!tracker.check_reminder(1800));
+    tracker.tick(true, Duration::from_secs(1));
+    assert!(tracker.check_reminder(1800));
+
+    // Implicit reset via game process exit also clears reminder state
+    tracker.tick_with_pid(true, Some(999999), Duration::from_secs(1));
+    tracker.tick_with_pid(false, None, Duration::from_secs(1));
+    assert_eq!(tracker.elapsed_playtime().as_secs(), 0);
+    tracker.tick(true, Duration::from_secs(1800));
+    assert!(tracker.check_reminder(1800));
+}
+
+#[test]
+fn test_check_reminder_coalesced_ticks_fire_once() {
+    let mut tracker = time_reminder::detector::SessionTracker::new();
+    tracker.tick(true, Duration::from_secs(1799));
+    assert!(!tracker.check_reminder(1800));
+
+    // Jump across 1800s boundary in one coalesced tick
+    tracker.tick(true, Duration::from_secs(3)); // 1802s
+    assert!(tracker.check_reminder(1800));
+
+    // Subsequent tick past boundary must not double-fire
+    tracker.tick(true, Duration::from_secs(1)); // 1803s
+    assert!(!tracker.check_reminder(1800));
+}
+
+#[test]
+fn test_check_reminder_interval_change_mid_session() {
+    // 3600 -> 1800 after a 3600s alert: should not spam at 3600s, should fire at 5400s
+    let mut tracker = time_reminder::detector::SessionTracker::new();
+    tracker.tick(true, Duration::from_secs(3600));
+    assert!(tracker.check_reminder(3600));
+
+    assert!(!tracker.check_reminder(1800));
+    tracker.tick(true, Duration::from_secs(1799)); // 5399s
+    assert!(!tracker.check_reminder(1800));
+    tracker.tick(true, Duration::from_secs(1)); // 5400s
+    assert!(tracker.check_reminder(1800));
+
+    // 1800 -> 3600 after a 1800s alert: should fire at 3600s
+    let mut tracker2 = time_reminder::detector::SessionTracker::new();
+    tracker2.tick(true, Duration::from_secs(1800));
+    assert!(tracker2.check_reminder(1800));
+
+    assert!(!tracker2.check_reminder(3600));
+    tracker2.tick(true, Duration::from_secs(1799)); // 3599s
+    assert!(!tracker2.check_reminder(3600));
+    tracker2.tick(true, Duration::from_secs(1)); // 3600s
+    assert!(tracker2.check_reminder(3600));
+}
+
+#[test]
+fn test_check_reminder_zero_interval_returns_false() {
+    let mut tracker = time_reminder::detector::SessionTracker::new();
+    assert!(!tracker.check_reminder(0));
+    tracker.tick(true, Duration::from_secs(1800));
+    assert!(!tracker.check_reminder(0));
+}

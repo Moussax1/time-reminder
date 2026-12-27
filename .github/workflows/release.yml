@@ -47,8 +47,8 @@ jobs:
             "run_on_startup": false
           }
           '@
-          [System.IO.File]::WriteAllText("$distDir/config.example.json", $cfg, [System.Text.Encoding]::UTF8)
-          [System.IO.File]::WriteAllText("$distDir/config.json", $cfg, [System.Text.Encoding]::UTF8)
+          [System.IO.File]::WriteAllText("$distDir/config.example.json", $cfg, [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText("$distDir/config.json", $cfg, [System.Text.UTF8Encoding]::new($false))
           
           $zipPath = "dist/time-reminder-$tag-windows-x64.zip"
           Compress-Archive -Path "$distDir/*" -DestinationPath $zipPath -Force

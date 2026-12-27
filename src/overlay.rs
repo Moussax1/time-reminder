@@ -417,8 +417,12 @@ impl OverlayWindow {
     }
 
     pub fn update_surface(&self, buf: &PixelBuffer, alpha: u8, dst_pos: Option<(i32, i32)>) {
+        let Some((width_i32, height_i32, byte_len)) = validate_pixel_buffer(buf) else {
+            return;
+        };
+
         // SAFETY: All GDI objects (screen_dc, mem_dc, bitmap, old_bmp) are created, selected,
-        // and safely deleted or released before returning. Memory copy respects exact buffer bounds.
+        // and safely deleted or released before returning. Memory copy respects exact validated bounds.
         unsafe {
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
@@ -436,8 +440,8 @@ impl OverlayWindow {
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: buf.width as i32,
-                    biHeight: -(buf.height as i32), // Top-down
+                    biWidth: width_i32,
+                    biHeight: -height_i32, // Top-down
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -461,12 +465,12 @@ impl OverlayWindow {
             };
 
             if !bits.is_null() {
-                // SAFETY: bits points to memory allocated by CreateDIBSection with size buf.width * buf.height * 4.
-                // buf.data is a contiguous slice of exactly that size.
+                // SAFETY: validate_pixel_buffer verified byte_len == width_i32 * height_i32 * 4 == buf.data.len() * 4,
+                // matching the allocation returned by CreateDIBSection.
                 std::ptr::copy_nonoverlapping(
                     buf.data.as_ptr() as *const u8,
                     bits as *mut u8,
-                    buf.data.len() * 4,
+                    byte_len,
                 );
             }
 
@@ -474,8 +478,8 @@ impl OverlayWindow {
 
             let pt_src = POINT { x: 0, y: 0 };
             let sz = SIZE {
-                cx: buf.width as i32,
-                cy: buf.height as i32,
+                cx: width_i32,
+                cy: height_i32,
             };
 
             let blend = BLENDFUNCTION {
@@ -506,6 +510,22 @@ impl OverlayWindow {
             ReleaseDC(None, screen_dc);
         }
     }
+}
+
+/// Validates that `buf` has positive `i32`-bounded dimensions matching `buf.data.len()`
+/// and returns `(width_i32, height_i32, byte_len)` for safe 32bpp GDI DIB blitting.
+pub fn validate_pixel_buffer(buf: &PixelBuffer) -> Option<(i32, i32, usize)> {
+    if buf.width == 0 || buf.height == 0 {
+        return None;
+    }
+    let width_i32 = i32::try_from(buf.width).ok()?;
+    let height_i32 = i32::try_from(buf.height).ok()?;
+    let pixel_count = buf.width.checked_mul(buf.height)?;
+    if pixel_count != buf.data.len() {
+        return None;
+    }
+    let byte_len = buf.data.len().checked_mul(4)?;
+    Some((width_i32, height_i32, byte_len))
 }
 
 impl Drop for OverlayWindow {

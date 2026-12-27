@@ -38,27 +38,76 @@ fn test_run_on_startup_backward_compatibility() {
     assert!(loaded.custom_games.is_empty());
 }
 
+const TEST_RUN_KEY_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+struct TestRegValueGuard {
+    subkey: &'static str,
+    value_name: String,
+}
+
+impl Drop for TestRegValueGuard {
+    fn drop(&mut self) {
+        let _ = time_reminder::config::set_run_on_startup_at(
+            self.subkey,
+            &self.value_name,
+            std::path::Path::new(""),
+            false,
+        );
+    }
+}
+
 #[test]
 fn test_run_on_startup_registry_functions() {
-    use time_reminder::config::{check_run_on_startup, set_run_on_startup};
-    let initial = check_run_on_startup();
+    use time_reminder::config::{check_run_on_startup_at, set_run_on_startup_at};
+
+    let value_name = format!("TimeReminder_Test_{}", std::process::id());
+    let _guard = TestRegValueGuard {
+        subkey: TEST_RUN_KEY_SUBKEY,
+        value_name: value_name.clone(),
+    };
+    let exe_path = std::env::current_exe().unwrap();
+
+    // Ensure clean start for the isolated test value
+    let _ = set_run_on_startup_at(TEST_RUN_KEY_SUBKEY, &value_name, &exe_path, false);
+    assert!(!check_run_on_startup_at(TEST_RUN_KEY_SUBKEY, &value_name));
 
     // Verify enabling
-    let res = set_run_on_startup(true);
-    assert!(res.is_ok(), "set_run_on_startup(true) failed: {:?}", res);
-    assert!(check_run_on_startup());
+    let res = set_run_on_startup_at(TEST_RUN_KEY_SUBKEY, &value_name, &exe_path, true);
+    assert!(res.is_ok(), "set_run_on_startup_at(true) failed: {:?}", res);
+    assert!(check_run_on_startup_at(TEST_RUN_KEY_SUBKEY, &value_name));
 
     // Verify disabling
-    let res_disable = set_run_on_startup(false);
+    let res_disable = set_run_on_startup_at(TEST_RUN_KEY_SUBKEY, &value_name, &exe_path, false);
     assert!(
         res_disable.is_ok(),
-        "set_run_on_startup(false) failed: {:?}",
+        "set_run_on_startup_at(false) failed: {:?}",
         res_disable
     );
-    assert!(!check_run_on_startup());
+    assert!(!check_run_on_startup_at(TEST_RUN_KEY_SUBKEY, &value_name));
+}
 
-    // Restore initial state
-    let _ = set_run_on_startup(initial);
+#[test]
+fn test_set_run_on_startup_at_delete_nonexistent_returns_ok() {
+    use time_reminder::config::{check_run_on_startup_at, set_run_on_startup_at};
+
+    let value_name = format!("TimeReminder_Test_Missing_{}", std::process::id());
+    let _guard = TestRegValueGuard {
+        subkey: TEST_RUN_KEY_SUBKEY,
+        value_name: value_name.clone(),
+    };
+
+    assert!(!check_run_on_startup_at(TEST_RUN_KEY_SUBKEY, &value_name));
+    let res = set_run_on_startup_at(
+        TEST_RUN_KEY_SUBKEY,
+        &value_name,
+        std::path::Path::new(""),
+        false,
+    );
+    assert!(
+        res.is_ok(),
+        "Deleting a non-existent test value should return Ok(()): {:?}",
+        res
+    );
 }
 
 #[test]
@@ -100,4 +149,66 @@ fn test_atomic_save_config() {
     let tmp_path = temp_path.with_extension("tmp");
     assert!(!tmp_path.exists());
     let _ = std::fs::remove_file(&temp_path);
+}
+
+#[test]
+fn test_load_config_with_utf8_bom() {
+    let temp_path = std::env::temp_dir().join(format!(
+        "test_bom_time_reminder_config_{}.json",
+        std::process::id()
+    ));
+    let bak_path = std::path::PathBuf::from(format!("{}.bak", temp_path.display()));
+    let _ = std::fs::remove_file(&temp_path);
+    let _ = std::fs::remove_file(&bak_path);
+
+    let expected = time_reminder::config::Config {
+        interval_minutes: 45,
+        display_duration_secs: 6,
+        time_format: "24h".to_string(),
+        position: "top-left".to_string(),
+        hotkey: "Ctrl+Shift+T".to_string(),
+        run_on_startup: true,
+        ignored_processes: vec!["vlc.exe".to_string()],
+        custom_games: vec!["mygame.exe".to_string()],
+    };
+    let bom_json = format!("\u{FEFF}{}", serde_json::to_string_pretty(&expected).unwrap());
+    std::fs::write(&temp_path, bom_json.as_bytes()).unwrap();
+
+    let loaded = time_reminder::config::load_config(&temp_path);
+    assert_eq!(loaded, expected);
+    assert!(!bak_path.exists(), "BOM-prefixed valid config should not create .bak");
+
+    let _ = std::fs::remove_file(&temp_path);
+    let _ = std::fs::remove_file(&bak_path);
+}
+
+#[test]
+fn test_load_config_malformed_json_backs_up_without_wiping() {
+    let temp_path = std::env::temp_dir().join(format!(
+        "test_malformed_time_reminder_config_{}.json",
+        std::process::id()
+    ));
+    let bak_path = std::path::PathBuf::from(format!("{}.bak", temp_path.display()));
+    let _ = std::fs::remove_file(&temp_path);
+    let _ = std::fs::remove_file(&bak_path);
+
+    let raw_bytes = b"{ \"interval_minutes\": 45, malformed }";
+    std::fs::write(&temp_path, raw_bytes).unwrap();
+
+    let loaded = time_reminder::config::load_config(&temp_path);
+    assert_eq!(loaded, time_reminder::config::Config::default());
+    assert_eq!(
+        std::fs::read(&temp_path).unwrap(),
+        raw_bytes,
+        "Original malformed config.json must not be overwritten"
+    );
+    assert!(bak_path.exists(), "Expected backup file at <path>.bak");
+    assert_eq!(
+        std::fs::read(&bak_path).unwrap(),
+        raw_bytes,
+        "Backup file must preserve exact original bytes"
+    );
+
+    let _ = std::fs::remove_file(&temp_path);
+    let _ = std::fs::remove_file(&bak_path);
 }
