@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, PostMessageW,
+    GetCursorPos, GetMessageW, GetSystemMetrics, IsWindow, KillTimer, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, HICON,
     HTCAPTION, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
@@ -772,6 +772,10 @@ pub fn show_settings_dialog(
                     "show_settings_dialog: received WM_QUIT or exit, wParam={}",
                     msg.wParam.0
                 ));
+                let _ = KillTimer(hwnd, 200);
+                if IsWindow(hwnd).as_bool() {
+                    let _ = DestroyWindow(hwnd);
+                }
                 if msg.message == WM_QUIT {
                     PostQuitMessage(msg.wParam.0 as i32);
                 }

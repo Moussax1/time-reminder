@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+use std::cell::RefCell;
 use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -23,9 +24,10 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetTimer, TranslateMessage, HCURSOR, HICON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TranslateMessage,
+    GWLP_USERDATA, HCURSOR, HICON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_NCDESTROY,
     WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -44,13 +46,46 @@ fn get_config_path() -> PathBuf {
     PathBuf::from("config.json")
 }
 
+struct DaemonState {
+    config: Config,
+    config_path: PathBuf,
+    tracker: SessionTracker,
+    overlay: OverlayWindow,
+    tray: Option<TrayIcon>,
+    settings_open: bool,
+    needs_tray_re_add: bool,
+}
+
+struct UserDataGuard(HWND);
+
+impl Drop for UserDataGuard {
+    fn drop(&mut self) {
+        // SAFETY: Clears the GWLP_USERDATA pointer before the stack-allocated RefCell<DaemonState> drops.
+        unsafe {
+            if !self.0.is_invalid() {
+                let _ = SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn main_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<DaemonState>;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state_ref = &*ptr;
+
     match msg {
+        WM_NCDESTROY => {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DESTROY => {
             log_debug("main_wndproc: WM_DESTROY");
             PostQuitMessage(0);
@@ -79,6 +114,297 @@ unsafe extern "system" fn main_wndproc(
                     windows::Win32::Foundation::WPARAM(0),
                     lparam,
                 );
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == 100 => {
+            if let Ok(mut state) = state_ref.try_borrow_mut() {
+                let (playing, game_pid) = detect_game_fullscreen_filtered(
+                    &state.config.ignored_processes,
+                    &state.config.custom_games,
+                );
+                // Sample user input idle duration once per tick
+                let idle_duration = time_reminder::detector::get_idle_duration();
+                let is_active = idle_duration < IDLE_ACTIVE_THRESHOLD;
+
+                if playing && is_active {
+                    // Actively playing: accumulate 1 second of playtime
+                    state
+                        .tracker
+                        .tick_with_pid(true, game_pid, Duration::from_secs(1));
+                } else if playing && !is_active {
+                    // In-game but idle (e.g. cutscene, pause screen, short break):
+                    // If AFK for more than 30 minutes, reset session so leaving game overnight doesn't linger
+                    if idle_duration >= Duration::from_secs(1800) {
+                        state.tracker.reset();
+                    } else {
+                        state.tracker.tick_with_pid(true, game_pid, Duration::ZERO);
+                    }
+                } else {
+                    // Not in a game (e.g. desktop, watching movie, or game closed): advance inactivity towards session reset
+                    state
+                        .tracker
+                        .tick_with_pid(false, None, Duration::from_secs(1));
+                }
+
+                // Suppress reminder popups while Settings is open so they do not collide with the preview HUD.
+                if !state.settings_open {
+                    let interval_secs = (state.config.interval_minutes as u64) * 60;
+                    if playing && is_active && state.tracker.check_reminder(interval_secs) {
+                        let DaemonState {
+                            ref mut overlay,
+                            ref tracker,
+                            ref config,
+                            ..
+                        } = *state;
+                        trigger_time_reminder(overlay, tracker, config);
+                    }
+                    state.overlay.update();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if let Ok(mut state) = state_ref.try_borrow_mut() {
+                if !state.settings_open {
+                    log_debug("WM_HOTKEY received -> triggering reminder OSD");
+                    let DaemonState {
+                        ref mut overlay,
+                        ref tracker,
+                        ref config,
+                        ..
+                    } = *state;
+                    trigger_time_reminder(overlay, tracker, config);
+                    overlay.update();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_MENU => {
+            let taken = match state_ref.try_borrow_mut() {
+                Ok(mut state) => {
+                    let tray = state.tray.take();
+                    tray.map(|t| (t, state.config.interval_minutes))
+                }
+                Err(_) => return LRESULT(0),
+            };
+            let Some((tray, active_interval)) = taken else {
+                return LRESULT(0);
+            };
+
+            log_debug("Displaying tray context menu...");
+            let cmd = tray.show_menu(hwnd, active_interval);
+
+            let (should_destroy, leftover_tray) = match state_ref.try_borrow_mut() {
+                Ok(mut state) => {
+                    let leftover = if state.tray.is_none() {
+                        state.tray = Some(tray);
+                        None
+                    } else {
+                        Some(tray)
+                    };
+                    if state.needs_tray_re_add {
+                        state.needs_tray_re_add = false;
+                        if let Some(ref mut t) = state.tray {
+                            let _ = t.re_add();
+                        }
+                    }
+
+                    let destroy = match cmd {
+                        CMD_INTERVAL_15 => {
+                            state.config.interval_minutes = 15;
+                            if let Err(e) = save_config(&state.config_path, &state.config) {
+                                eprintln!(
+                                    "[WARN] Failed to save config to {:?}: {}",
+                                    state.config_path, e
+                                );
+                            }
+                            log_debug("Interval changed to 15m via tray menu.");
+                            false
+                        }
+                        CMD_INTERVAL_30 => {
+                            state.config.interval_minutes = 30;
+                            if let Err(e) = save_config(&state.config_path, &state.config) {
+                                eprintln!(
+                                    "[WARN] Failed to save config to {:?}: {}",
+                                    state.config_path, e
+                                );
+                            }
+                            log_debug("Interval changed to 30m via tray menu.");
+                            false
+                        }
+                        CMD_INTERVAL_45 => {
+                            state.config.interval_minutes = 45;
+                            if let Err(e) = save_config(&state.config_path, &state.config) {
+                                eprintln!(
+                                    "[WARN] Failed to save config to {:?}: {}",
+                                    state.config_path, e
+                                );
+                            }
+                            log_debug("Interval changed to 45m via tray menu.");
+                            false
+                        }
+                        CMD_INTERVAL_60 => {
+                            state.config.interval_minutes = 60;
+                            if let Err(e) = save_config(&state.config_path, &state.config) {
+                                eprintln!(
+                                    "[WARN] Failed to save config to {:?}: {}",
+                                    state.config_path, e
+                                );
+                            }
+                            log_debug("Interval changed to 60m via tray menu.");
+                            false
+                        }
+                        CMD_SETTINGS => {
+                            let _ = PostMessageW(hwnd, WM_APP_TRAY_GUI, WPARAM(0), LPARAM(0));
+                            false
+                        }
+                        CMD_TEST_NOTIF => {
+                            log_debug("Test notification triggered via tray menu.");
+                            if !state.settings_open {
+                                let DaemonState {
+                                    ref mut overlay,
+                                    ref tracker,
+                                    ref config,
+                                    ..
+                                } = *state;
+                                trigger_time_reminder(overlay, tracker, config);
+                                overlay.update();
+                            }
+                            false
+                        }
+                        CMD_RESET_SESSION => {
+                            log_debug("Session timer reset via tray menu.");
+                            state.tracker.reset();
+                            if !state.settings_open {
+                                let DaemonState {
+                                    ref mut overlay,
+                                    ref tracker,
+                                    ref config,
+                                    ..
+                                } = *state;
+                                trigger_time_reminder(overlay, tracker, config);
+                                overlay.update();
+                            }
+                            false
+                        }
+                        CMD_EXIT => {
+                            log_debug("Exit requested via tray menu.");
+                            true
+                        }
+                        _ => false,
+                    };
+                    (destroy, leftover)
+                }
+                Err(_) => (false, Some(tray)),
+            };
+            drop(leftover_tray);
+
+            if should_destroy {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_GUI => {
+            let (cfg_snapshot, elapsed) = {
+                let Ok(mut state) = state_ref.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                // If activated from an external second instance (wParam == 1), ensure tray icon is restored
+                if wparam.0 == 1 {
+                    if let Some(ref mut tray) = state.tray {
+                        let _ = tray.re_add();
+                    } else {
+                        state.needs_tray_re_add = true;
+                    }
+                }
+                if state.settings_open {
+                    return LRESULT(0);
+                }
+                state.settings_open = true;
+                state.overlay.hide();
+                (state.config.clone(), state.tracker.elapsed_playtime())
+            };
+
+            // Left-click -> Retro Settings GUI
+            log_debug("Opening 8-Bit Retro Settings GUI...");
+            let action = show_settings_dialog(&cfg_snapshot, Some(elapsed));
+
+            let should_destroy = {
+                let Ok(mut state) = state_ref.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                state.settings_open = false;
+                match action {
+                    SettingsAction::Save(new_cfg) => {
+                        let old_hotkey = state.config.hotkey.clone();
+                        state.config = new_cfg;
+                        let DaemonState {
+                            ref config,
+                            ref config_path,
+                            ref mut overlay,
+                            ..
+                        } = *state;
+                        apply_config(config_path, config, Some(overlay));
+
+                        // If hotkey changed, update registration
+                        if state.config.hotkey != old_hotkey {
+                            let _ = UnregisterHotKey(hwnd, 1);
+                            let (mod_flags, vk) =
+                                time_reminder::config::parse_hotkey(&state.config.hotkey);
+                            let _ = RegisterHotKey(
+                                hwnd,
+                                1,
+                                windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS(
+                                    mod_flags,
+                                ),
+                                vk,
+                            );
+                        }
+
+                        log_debug("Settings saved. OSD preview closed.");
+                        false
+                    }
+                    SettingsAction::ResetSession(new_cfg) => {
+                        state.config = new_cfg;
+                        let DaemonState {
+                            ref config,
+                            ref config_path,
+                            ref mut tracker,
+                            ref mut overlay,
+                            ..
+                        } = *state;
+                        apply_config(config_path, config, Some(overlay));
+                        log_debug("Session timer reset via Settings GUI.");
+                        tracker.reset();
+                        trigger_time_reminder(overlay, tracker, config);
+                        overlay.update();
+                        false
+                    }
+                    SettingsAction::ExitApp => {
+                        log_debug("ExitApp chosen in Retro Settings GUI. Exiting daemon.");
+                        true
+                    }
+                    SettingsAction::Cancel => {
+                        log_debug("Retro Settings GUI cancelled/closed.");
+                        false
+                    }
+                }
+            };
+
+            if should_destroy {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_APP_RE_ADD_TRAY => {
+            log_debug("Re-adding tray icon after Explorer restart (TaskbarCreated)...");
+            if let Ok(mut state) = state_ref.try_borrow_mut() {
+                if let Some(ref mut tray) = state.tray {
+                    let _ = tray.re_add();
+                } else {
+                    state.needs_tray_re_add = true;
+                }
             }
             LRESULT(0)
         }
@@ -145,7 +471,7 @@ fn main() {
     time_reminder::tray::enable_dark_mode_menu();
     let args: Vec<String> = env::args().collect();
     let config_path = get_config_path();
-    let mut config = load_config(&config_path);
+    let config = load_config(&config_path);
 
     // Clean CLI exit flag
     if args.iter().any(|a| a == "--exit" || a == "--quit") {
@@ -290,7 +616,7 @@ fn main() {
 
         let wm_taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         WM_TASKBAR_CREATED.store(wm_taskbar_created, std::sync::atomic::Ordering::Relaxed);
-        let mut tray = match TrayIcon::new(hwnd) {
+        let tray = match TrayIcon::new(hwnd) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("Failed to initialize system tray icon: {:?}", e);
@@ -304,7 +630,8 @@ fn main() {
                 return;
             }
         };
-        let mut tracker = SessionTracker::new();
+        let tracker = SessionTracker::new();
+        let overlay_hwnd = overlay.hwnd();
 
         // 1-second background tick timer
         SetTimer(hwnd, 100, 1000, None);
@@ -315,155 +642,39 @@ fn main() {
         // Trim working set memory after initialization
         time_reminder::trim_working_set();
 
+        let state_cell = RefCell::new(DaemonState {
+            config,
+            config_path,
+            tracker,
+            overlay,
+            tray: Some(tray),
+            settings_open: false,
+            needs_tray_re_add: false,
+        });
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_USERDATA,
+            (&state_cell as *const RefCell<DaemonState>) as isize,
+        );
+        let _user_data_guard = UserDataGuard(hwnd);
+
         let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if msg.hwnd == overlay.hwnd() {
-                overlay.update();
-            } else if msg.message == WM_TIMER && msg.wParam.0 == 100 {
-                let (playing, game_pid) = detect_game_fullscreen_filtered(
-                    &config.ignored_processes,
-                    &config.custom_games,
-                );
-                // Sample user input idle duration once per tick
-                let idle_duration = time_reminder::detector::get_idle_duration();
-                let is_active = idle_duration < IDLE_ACTIVE_THRESHOLD;
-
-                if playing && is_active {
-                    // Actively playing: accumulate 1 second of playtime
-                    tracker.tick_with_pid(true, game_pid, Duration::from_secs(1));
-                } else if playing && !is_active {
-                    // In-game but idle (e.g. cutscene, pause screen, short break):
-                    // If AFK for more than 30 minutes, reset session so leaving game overnight doesn't linger
-                    if idle_duration >= Duration::from_secs(1800) {
-                        tracker.reset();
-                    } else {
-                        tracker.tick_with_pid(true, game_pid, Duration::ZERO);
-                    }
-                } else {
-                    // Not in a game (e.g. desktop, watching movie, or game closed): advance inactivity towards session reset
-                    tracker.tick_with_pid(false, None, Duration::from_secs(1));
-                }
-
-                let interval_secs = (config.interval_minutes as u64) * 60;
-
-                // Check interval trigger (only when playing actively and interval reached)
-                if playing && is_active && tracker.check_reminder(interval_secs) {
-                    trigger_time_reminder(&mut overlay, &tracker, &config);
-                }
-
-                overlay.update();
-            } else if msg.message == WM_HOTKEY {
-                // Hotkey pressed -> trigger OSD and immediately update first frame
-                log_debug("WM_HOTKEY received -> triggering reminder OSD");
-                trigger_time_reminder(&mut overlay, &tracker, &config);
-                overlay.update();
-            } else if msg.message == WM_APP_TRAY_MENU {
-                // Right-click -> Context Menu
-                log_debug("Displaying tray context menu...");
-                let cmd = tray.show_menu(hwnd, config.interval_minutes);
-                match cmd {
-                    CMD_INTERVAL_15 => {
-                        config.interval_minutes = 15;
-                        let _ = save_config(&config_path, &config);
-                        log_debug("Interval changed to 15m via tray menu.");
-                    }
-                    CMD_INTERVAL_30 => {
-                        config.interval_minutes = 30;
-                        let _ = save_config(&config_path, &config);
-                        log_debug("Interval changed to 30m via tray menu.");
-                    }
-                    CMD_INTERVAL_45 => {
-                        config.interval_minutes = 45;
-                        let _ = save_config(&config_path, &config);
-                        log_debug("Interval changed to 45m via tray menu.");
-                    }
-                    CMD_INTERVAL_60 => {
-                        config.interval_minutes = 60;
-                        let _ = save_config(&config_path, &config);
-                        log_debug("Interval changed to 60m via tray menu.");
-                    }
-                    CMD_SETTINGS => {
-                        let _ = PostMessageW(hwnd, WM_APP_TRAY_GUI, WPARAM(0), LPARAM(0));
-                    }
-                    CMD_TEST_NOTIF => {
-                        log_debug("Test notification triggered via tray menu.");
-                        trigger_time_reminder(&mut overlay, &tracker, &config);
-                        overlay.update();
-                    }
-                    CMD_RESET_SESSION => {
-                        log_debug("Session timer reset via tray menu.");
-                        tracker.reset();
-                        trigger_time_reminder(&mut overlay, &tracker, &config);
-                        overlay.update();
-                    }
-                    CMD_EXIT => {
-                        log_debug("Exit requested via tray menu.");
-                        let _ = DestroyWindow(hwnd);
-                        break;
-                    }
-                    _ => {}
-                }
-            } else if msg.message == WM_APP_TRAY_GUI {
-                // If activated from an external second instance (wParam == 1), ensure tray icon is restored
-                if msg.wParam.0 == 1 {
-                    let _ = tray.re_add();
-                }
-                // Left-click -> Retro Settings GUI
-                log_debug("Opening 8-Bit Retro Settings GUI...");
-                overlay.hide();
-                let action = show_settings_dialog(&config, Some(tracker.elapsed_playtime()));
-                match action {
-                    SettingsAction::Save(new_cfg) => {
-                        let old_hotkey = config.hotkey.clone();
-                        config = new_cfg;
-                        apply_config(&config_path, &config, Some(&mut overlay));
-
-                        // If hotkey changed, update registration
-                        if config.hotkey != old_hotkey {
-                            let _ = UnregisterHotKey(hwnd, 1);
-                            let (mod_flags, vk) =
-                                time_reminder::config::parse_hotkey(&config.hotkey);
-                            let _ = RegisterHotKey(
-                                hwnd,
-                                1,
-                                windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS(
-                                    mod_flags,
-                                ),
-                                vk,
-                            );
-                        }
-
-                        log_debug("Settings saved. OSD preview closed.");
-                    }
-                    SettingsAction::ResetSession(new_cfg) => {
-                        config = new_cfg;
-                        apply_config(&config_path, &config, Some(&mut overlay));
-                        log_debug("Session timer reset via Settings GUI.");
-                        tracker.reset();
-                        trigger_time_reminder(&mut overlay, &tracker, &config);
-                        overlay.update();
-                    }
-                    SettingsAction::ExitApp => {
-                        log_debug("ExitApp chosen in Retro Settings GUI. Exiting daemon.");
-                        let _ = DestroyWindow(hwnd);
-                        break;
-                    }
-                    SettingsAction::Cancel => {
-                        log_debug("Retro Settings GUI cancelled/closed.");
+            if msg.hwnd == overlay_hwnd {
+                if let Ok(mut state) = state_cell.try_borrow_mut() {
+                    if !state.settings_open {
+                        state.overlay.update();
                     }
                 }
-            } else if msg.message == WM_APP_RE_ADD_TRAY {
-                log_debug("Re-adding tray icon after Explorer restart (TaskbarCreated)...");
-                let _ = tray.re_add();
             }
-
             let _ = TranslateMessage(&msg);
             let _ = DispatchMessageW(&msg);
         }
 
         let _ = KillTimer(hwnd, 100);
         let _ = UnregisterHotKey(hwnd, 1);
-        drop(tray);
+        drop(_user_data_guard);
+        drop(state_cell);
     }
 
     println!("Time Reminder daemon stopped cleanly.");
