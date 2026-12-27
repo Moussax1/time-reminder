@@ -1,6 +1,6 @@
 #[test]
 fn test_project_compiles_and_version_matches() {
-    assert_eq!(time_reminder::version(), "0.2.2");
+    assert_eq!(time_reminder::version(), "0.2.3");
 }
 
 #[test]
