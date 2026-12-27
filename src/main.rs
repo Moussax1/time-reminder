@@ -474,6 +474,7 @@ fn main() {
     // using minimal access rights (no WRITE_DAC / WRITE_OWNER) and close any unused handles.
     const WINSTA_ATTACH_RIGHTS: u32 = 0x0001 // WINSTA_ENUMDESKTOPS
         | 0x0002 // WINSTA_READATTRIBUTES
+        | 0x0010 // WINSTA_WRITEATTRIBUTES (required by RegisterHotKey)
         | 0x0020 // WINSTA_ACCESSGLOBALATOMS
         | 0x0200; // WINSTA_READSCREEN
     const DESKTOP_ATTACH_RIGHTS: u32 = 0x0001 // DESKTOP_READOBJECTS
