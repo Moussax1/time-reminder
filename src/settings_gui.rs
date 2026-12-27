@@ -1,25 +1,24 @@
 use crate::config::Config;
-use crate::overlay::OverlayWindow;
+use crate::overlay::{LayeredSurface, OverlayWindow};
 use crate::renderer::PixelBuffer;
 use crate::tray::log_debug;
 use std::sync::{Mutex, Once};
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateRoundRectRgn, DeleteDC, DeleteObject, GetDC,
-    GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, SetWindowRgn, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, GetSystemMetrics, IsWindow, KillTimer, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, HICON,
-    HTCAPTION, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-    SWP_SHOWWINDOW, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WM_ACTIVATE, WM_CLOSE,
-    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NULL, WM_QUIT, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, HICON, HTCAPTION,
+    HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_SHOWWINDOW,
+    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NULL, WM_QUIT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // Rect for button hit-testing
@@ -63,6 +62,8 @@ pub struct SettingsState {
     pub closed: bool,
     pub opened_at: std::time::Instant,
     pub preview_overlay: Option<OverlayWindow>,
+    surface: Option<LayeredSurface>,
+    last_preview_time: String,
     pub session_str: String,
 }
 
@@ -108,18 +109,36 @@ fn request_close(hwnd: HWND, action: SettingsAction) {
     }
 }
 
-fn refresh_preview_hud() {
+fn refresh_preview_hud(only_if_time_changed: bool) {
+    // Windows local time via SystemTime conversion
+    let local = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     let taken = GLOBAL_SETTINGS_STATE.lock().ok().and_then(|mut guard| {
         let state = guard.as_mut()?;
         if state.closed {
             return None;
         }
+        let (time_str, ampm_str) = crate::renderer::format_clock(
+            local.wHour as u32,
+            local.wMinute as u32,
+            &state.config.time_format,
+        );
+        let time_key = format!("{} {}", time_str, ampm_str);
+        if only_if_time_changed && state.last_preview_time == time_key {
+            return None;
+        }
+        state.last_preview_time = time_key;
         let overlay = state.preview_overlay.take()?;
-        Some((overlay, state.config.clone(), state.session_str.clone()))
+        Some((
+            overlay,
+            time_str,
+            ampm_str,
+            state.config.position.clone(),
+            state.session_str.clone(),
+        ))
     });
 
-    if let Some((mut overlay, cfg, session_str)) = taken {
-        update_preview_hud(&mut overlay, &cfg, &session_str);
+    if let Some((mut overlay, time_str, ampm_str, position, session_str)) = taken {
+        overlay.show_preview(&time_str, &ampm_str, &session_str, &position);
         let leftover = if let Ok(mut guard) = GLOBAL_SETTINGS_STATE.lock() {
             if let Some(state) = guard.as_mut() {
                 if !state.closed && state.preview_overlay.is_none() {
@@ -136,6 +155,32 @@ fn refresh_preview_hud() {
         };
         drop(leftover);
     }
+}
+
+fn repaint_settings_window(hwnd: HWND, cfg: &Config) {
+    let mut surface = GLOBAL_SETTINGS_STATE
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().and_then(|s| s.surface.take()))
+        .unwrap_or_else(LayeredSurface::new);
+
+    render_and_update(hwnd, cfg, &mut surface);
+
+    let leftover = if let Ok(mut guard) = GLOBAL_SETTINGS_STATE.lock() {
+        if let Some(state) = guard.as_mut() {
+            if !state.closed && state.surface.is_none() {
+                state.surface = Some(surface);
+                None
+            } else {
+                Some(surface)
+            }
+        } else {
+            Some(surface)
+        }
+    } else {
+        Some(surface)
+    };
+    drop(leftover);
 }
 
 unsafe extern "system" fn settings_wndproc(
@@ -266,8 +311,8 @@ unsafe extern "system" fn settings_wndproc(
             };
 
             if let Some(cfg) = updated_cfg {
-                render_and_update(hwnd, &cfg);
-                refresh_preview_hud();
+                repaint_settings_window(hwnd, &cfg);
+                refresh_preview_hud(false);
             }
             LRESULT(0)
         }
@@ -352,7 +397,7 @@ unsafe extern "system" fn settings_wndproc(
             LRESULT(1)
         }
         WM_TIMER if wparam.0 == 200 => {
-            refresh_preview_hud();
+            refresh_preview_hud(true);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -492,104 +537,22 @@ pub fn render_settings_buffer(cfg: &Config) -> PixelBuffer {
     let save_w = "SAVE".len() as i32 * 9 - 1;
     buf.draw_text("SAVE", 319 + (136 - save_w) / 2, 337, 1, col_black);
 
-    // Footer Hints & Quick Actions (HOTKEY: ALT-T and [RESET SESSION])
-    buf.draw_text("HOTKEY: ALT-T", 25, 368, 1, col_muted);
+    // Footer Hints & Quick Actions (dynamic hotkey and [RESET SESSION])
+    let hotkey_display = cfg.hotkey.trim().replace('+', "-").to_ascii_uppercase();
+    let hotkey_label = if hotkey_display.is_empty() {
+        "HOTKEY: ALT-T".to_string()
+    } else {
+        format!("HOTKEY: {}", hotkey_display)
+    };
+    buf.draw_text(&hotkey_label, 25, 368, 1, col_muted);
     buf.draw_text("[RESET SESSION]", 319, 368, 1, col_muted);
 
     buf
 }
 
-fn render_and_update(hwnd: HWND, cfg: &Config) {
+fn render_and_update(hwnd: HWND, cfg: &Config, surface: &mut LayeredSurface) {
     let buf = render_settings_buffer(cfg);
-    let Some((width_i32, height_i32, byte_len)) = crate::overlay::validate_pixel_buffer(&buf)
-    else {
-        return;
-    };
-
-    // SAFETY: Allocates and paints a temporary 32-bit DIB section onto the layered window DC.
-    // Screen DC and memory DC are properly released and deleted on all code paths.
-    unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            return;
-        }
-
-        let mem_dc = match CreateCompatibleDC(screen_dc) {
-            dc if !dc.is_invalid() => dc,
-            _ => {
-                ReleaseDC(None, screen_dc);
-                return;
-            }
-        };
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width_i32,
-                biHeight: -height_i32,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            bmiColors: [windows::Win32::Graphics::Gdi::RGBQUAD::default()],
-        };
-
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let bitmap = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(b) if !b.is_invalid() => b,
-            _ => {
-                let _ = DeleteDC(mem_dc);
-                ReleaseDC(None, screen_dc);
-                return;
-            }
-        };
-
-        if !bits.is_null() {
-            // SAFETY: validate_pixel_buffer verified byte_len == width_i32 * height_i32 * 4 == buf.data.len() * 4,
-            // matching the allocation returned by CreateDIBSection.
-            std::ptr::copy_nonoverlapping(
-                buf.data.as_ptr() as *const u8,
-                bits as *mut u8,
-                byte_len,
-            );
-        }
-
-        let old_bmp = SelectObject(mem_dc, bitmap);
-        let pt_src = POINT { x: 0, y: 0 };
-        let sz = SIZE {
-            cx: width_i32,
-            cy: height_i32,
-        };
-
-        let blend = windows::Win32::Graphics::Gdi::BLENDFUNCTION {
-            BlendOp: 0,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: 1,
-        };
-
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            screen_dc,
-            None,
-            Some(&sz),
-            mem_dc,
-            Some(&pt_src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-
-        SelectObject(mem_dc, old_bmp);
-        let _ = DeleteObject(bitmap);
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(None, screen_dc);
-    }
+    surface.blit(hwnd, &buf, 255, None);
 }
 
 pub fn calculate_tray_flyout_pos(
@@ -722,6 +685,8 @@ pub fn show_settings_dialog(
         };
 
         let preview = OverlayWindow::new(&current_cfg.position, 4).ok();
+        let mut settings_surface = LayeredSurface::new();
+        render_and_update(hwnd, current_cfg, &mut settings_surface);
         if let Ok(mut g) = GLOBAL_SETTINGS_STATE.lock() {
             *g = Some(SettingsState {
                 config: current_cfg.clone(),
@@ -729,6 +694,8 @@ pub fn show_settings_dialog(
                 closed: false,
                 opened_at: std::time::Instant::now(),
                 preview_overlay: preview,
+                surface: Some(settings_surface),
+                last_preview_time: String::new(),
                 session_str,
             });
         }
@@ -739,7 +706,6 @@ pub fn show_settings_dialog(
             let _ = DeleteObject(hrgn);
         }
 
-        render_and_update(hwnd, current_cfg);
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = BringWindowToTop(hwnd);
@@ -747,7 +713,7 @@ pub fn show_settings_dialog(
         let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
 
         // Update preview HUD on screen now that the settings window is foregrounded on the active monitor
-        refresh_preview_hud();
+        refresh_preview_hud(false);
 
         // 1-second timer to update clock display while settings window is open
         let _ = SetTimer(hwnd, 200, 1000, None);

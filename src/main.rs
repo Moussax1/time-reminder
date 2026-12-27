@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::env;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time_reminder::config::{load_config, save_config, Config};
 use time_reminder::detector::{
     detect_game_fullscreen_filtered, format_session, SessionTracker, IDLE_ACTIVE_THRESHOLD,
@@ -17,10 +17,12 @@ use time_reminder::tray::{
     CMD_INTERVAL_60, CMD_RESET_SESSION, CMD_SETTINGS, CMD_TEST_NOTIF, NIN_SELECT, WM_TRAYICON,
 };
 use windows::core::w;
-use windows::Win32::Foundation::{GENERIC_ALL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::StationsAndDesktops::{
-    OpenDesktopW, OpenWindowStationW, SetProcessWindowStation, SetThreadDesktop,
-    DESKTOP_CONTROL_FLAGS,
+    CloseDesktop, CloseWindowStation, OpenDesktopW, OpenWindowStationW, SetProcessWindowStation,
+    SetThreadDesktop, DESKTOP_CONTROL_FLAGS,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -54,6 +56,7 @@ struct DaemonState {
     tray: Option<TrayIcon>,
     settings_open: bool,
     needs_tray_re_add: bool,
+    last_tick: Instant,
 }
 
 struct UserDataGuard(HWND);
@@ -127,11 +130,15 @@ unsafe extern "system" fn main_wndproc(
                 let idle_duration = time_reminder::detector::get_idle_duration();
                 let is_active = idle_duration < IDLE_ACTIVE_THRESHOLD;
 
+                let now = Instant::now();
+                let delta = now
+                    .saturating_duration_since(state.last_tick)
+                    .min(Duration::from_secs(5));
+                state.last_tick = now;
+
                 if playing && is_active {
-                    // Actively playing: accumulate 1 second of playtime
-                    state
-                        .tracker
-                        .tick_with_pid(true, game_pid, Duration::from_secs(1));
+                    // Actively playing: accumulate clamped wall-clock delta
+                    state.tracker.tick_with_pid(true, game_pid, delta);
                 } else if playing && !is_active {
                     // In-game but idle (e.g. cutscene, pause screen, short break):
                     // If AFK for more than 30 minutes, reset session so leaving game overnight doesn't linger
@@ -142,9 +149,7 @@ unsafe extern "system" fn main_wndproc(
                     }
                 } else {
                     // Not in a game (e.g. desktop, watching movie, or game closed): advance inactivity towards session reset
-                    state
-                        .tracker
-                        .tick_with_pid(false, None, Duration::from_secs(1));
+                    state.tracker.tick_with_pid(false, None, delta);
                 }
 
                 // Suppress reminder popups while Settings is open so they do not collide with the preview HUD.
@@ -184,16 +189,16 @@ unsafe extern "system" fn main_wndproc(
             let taken = match state_ref.try_borrow_mut() {
                 Ok(mut state) => {
                     let tray = state.tray.take();
-                    tray.map(|t| (t, state.config.interval_minutes))
+                    tray.map(|t| (t, state.config.interval_minutes, state.config.hotkey.clone()))
                 }
                 Err(_) => return LRESULT(0),
             };
-            let Some((tray, active_interval)) = taken else {
+            let Some((tray, active_interval, active_hotkey)) = taken else {
                 return LRESULT(0);
             };
 
             log_debug("Displaying tray context menu...");
-            let cmd = tray.show_menu(hwnd, active_interval);
+            let cmd = tray.show_menu_with_hotkey(hwnd, active_interval, &active_hotkey);
 
             let (should_destroy, leftover_tray) = match state_ref.try_borrow_mut() {
                 Ok(mut state) => {
@@ -451,19 +456,48 @@ fn apply_config(
     }
 }
 
+struct MutexGuardHandle(HANDLE);
+
+impl Drop for MutexGuardHandle {
+    fn drop(&mut self) {
+        // SAFETY: Closes the mutex handle owned by this guard when the daemon exits.
+        unsafe {
+            if !self.0.is_invalid() {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 fn main() {
     // Ensure the daemon thread is attached to the interactive desktop (WinSta0\Default)
-    // even when launched from Task Scheduler, startup scripts, or background processes.
+    // using minimal access rights (no WRITE_DAC / WRITE_OWNER) and close any unused handles.
+    const WINSTA_ATTACH_RIGHTS: u32 = 0x0001 // WINSTA_ENUMDESKTOPS
+        | 0x0002 // WINSTA_READATTRIBUTES
+        | 0x0020 // WINSTA_ACCESSGLOBALATOMS
+        | 0x0200; // WINSTA_READSCREEN
+    const DESKTOP_ATTACH_RIGHTS: u32 = 0x0001 // DESKTOP_READOBJECTS
+        | 0x0002 // DESKTOP_CREATEWINDOW
+        | 0x0004 // DESKTOP_CREATEMENU
+        | 0x0008 // DESKTOP_HOOKCONTROL
+        | 0x0040 // DESKTOP_ENUMERATE
+        | 0x0080; // DESKTOP_WRITEOBJECTS
+
     unsafe {
-        if let Ok(winsta) = OpenWindowStationW(w!("WinSta0"), false, GENERIC_ALL.0) {
-            let _ = SetProcessWindowStation(winsta);
-            if let Ok(desktop) = OpenDesktopW(
-                w!("Default"),
-                DESKTOP_CONTROL_FLAGS(0),
-                false,
-                GENERIC_ALL.0,
-            ) {
-                let _ = SetThreadDesktop(desktop);
+        if let Ok(winsta) = OpenWindowStationW(w!("WinSta0"), false, WINSTA_ATTACH_RIGHTS) {
+            if SetProcessWindowStation(winsta).is_ok() {
+                if let Ok(desktop) = OpenDesktopW(
+                    w!("Default"),
+                    DESKTOP_CONTROL_FLAGS(0),
+                    false,
+                    DESKTOP_ATTACH_RIGHTS,
+                ) {
+                    if SetThreadDesktop(desktop).is_err() {
+                        let _ = CloseDesktop(desktop);
+                    }
+                }
+            } else {
+                let _ = CloseWindowStation(winsta);
             }
         }
     }
@@ -496,27 +530,59 @@ fn main() {
         return;
     }
 
-    // Enforce single instance: if another instance is already running, restore tray icon, signal it to open settings and exit
-    // (Exempt --test-overlay so animation tests can run freely without interrupting the background daemon)
-    if !args.iter().any(|a| a == "--test-overlay") {
+    // Enforce single instance with a named mutex held for the daemon's lifetime.
+    // (Exempt --test-overlay so animation tests can run freely without interrupting the background daemon.)
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const std::ffi::c_void,
+            b_initial_owner: windows::Win32::Foundation::BOOL,
+            lp_name: windows::core::PCWSTR,
+        ) -> HANDLE;
+    }
+
+    let _instance_mutex = if !args.iter().any(|a| a == "--test-overlay") {
+        // SAFETY: Creates or opens a session-local named mutex; handle is closed by MutexGuardHandle on drop.
         unsafe {
-            if let Ok(existing_hwnd) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-                w!("TimeReminderDaemonClass"),
-                None,
-            ) {
-                if !existing_hwnd.is_invalid() {
-                    println!("Time Reminder daemon is already running. Restoring tray icon and focusing settings on active instance.");
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        existing_hwnd,
-                        WM_APP_TRAY_GUI,
-                        windows::Win32::Foundation::WPARAM(1),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
+            let handle = CreateMutexW(
+                std::ptr::null(),
+                windows::Win32::Foundation::BOOL(0),
+                w!(r"Local\TimeReminderSingleInstanceMutex"),
+            );
+            if !handle.is_invalid() {
+                let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
+                let guard = MutexGuardHandle(handle);
+                if already_exists {
+                    if let Ok(existing_hwnd) =
+                        windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                            w!("TimeReminderDaemonClass"),
+                            None,
+                        )
+                    {
+                        if !existing_hwnd.is_invalid() {
+                            println!("Time Reminder daemon is already running. Restoring tray icon on active instance.");
+                            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                existing_hwnd,
+                                WM_APP_RE_ADD_TRAY,
+                                windows::Win32::Foundation::WPARAM(0),
+                                windows::Win32::Foundation::LPARAM(0),
+                            );
+                        }
+                    }
                     return;
                 }
+                Some(guard)
+            } else {
+                eprintln!(
+                    "[WARN] Failed to create single-instance mutex: {:?}",
+                    GetLastError()
+                );
+                None
             }
         }
-    }
+    } else {
+        None
+    };
 
     // Test overlay CLI mode
     if args.iter().any(|a| a == "--test-overlay") {
@@ -650,6 +716,7 @@ fn main() {
             tray: Some(tray),
             settings_open: false,
             needs_tray_re_add: false,
+            last_tick: Instant::now(),
         });
         SetWindowLongPtrW(
             hwnd,

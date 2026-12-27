@@ -152,6 +152,57 @@ fn test_atomic_save_config() {
 }
 
 #[test]
+fn test_save_config_ignores_stale_tmp_and_leaves_no_tmp_files() {
+    struct DirCleanup(std::path::PathBuf);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "time_reminder_stale_tmp_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = DirCleanup(dir.clone());
+
+    let stale_tmp = dir.join("config.tmp");
+    std::fs::write(&stale_tmp, b"stale sentinel").unwrap();
+
+    let cfg_path = dir.join("config.json");
+    let expected = time_reminder::config::Config {
+        interval_minutes: 45,
+        display_duration_secs: 7,
+        time_format: "24h".to_string(),
+        position: "top-left".to_string(),
+        hotkey: "Ctrl+Alt+R".to_string(),
+        run_on_startup: true,
+        ignored_processes: vec!["vlc.exe".to_string()],
+        custom_games: vec!["balatro.exe".to_string()],
+    };
+
+    let res = time_reminder::config::save_config(&cfg_path, &expected);
+    assert!(res.is_ok(), "save_config failed: {:?}", res);
+
+    // Pre-existing config.tmp was never touched or overwritten.
+    assert_eq!(std::fs::read(&stale_tmp).unwrap(), b"stale sentinel");
+
+    // Zero new *.tmp files remain beside config.json.
+    let tmp_files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert_eq!(tmp_files, vec!["config.tmp".to_string()]);
+
+    let loaded = time_reminder::config::load_config(&cfg_path);
+    assert_eq!(loaded, expected);
+}
+
+#[test]
 fn test_load_config_with_utf8_bom() {
     let temp_path = std::env::temp_dir().join(format!(
         "test_bom_time_reminder_config_{}.json",

@@ -6,8 +6,8 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, W
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateRoundRectRgn, DeleteDC, DeleteObject, GetDC,
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, SetWindowRgn,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC, HBITMAP, HGDIOBJ,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -52,6 +52,184 @@ fn ease_in_cubic(t: f32) -> f32 {
     t * t * t
 }
 
+pub(crate) struct LayeredSurface {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_bmp: HGDIOBJ,
+    width: i32,
+    height: i32,
+    bits_ptr: *mut u8,
+}
+
+// SAFETY: GDI handles and DIB backing pointers are owned exclusively by LayeredSurface
+// and only accessed via `&mut self` on the owning window's UI thread.
+unsafe impl Send for LayeredSurface {}
+unsafe impl Sync for LayeredSurface {}
+
+impl LayeredSurface {
+    pub(crate) fn new() -> Self {
+        Self {
+            mem_dc: HDC::default(),
+            bitmap: HBITMAP::default(),
+            old_bmp: HGDIOBJ::default(),
+            width: 0,
+            height: 0,
+            bits_ptr: std::ptr::null_mut(),
+        }
+    }
+
+    fn release(&mut self) {
+        // SAFETY: Releases owned GDI objects in reverse selection order.
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.old_bmp.is_invalid() {
+                    SelectObject(self.mem_dc, self.old_bmp);
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(self.bitmap);
+                }
+                let _ = DeleteDC(self.mem_dc);
+            } else if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(self.bitmap);
+            }
+        }
+        self.mem_dc = HDC::default();
+        self.bitmap = HBITMAP::default();
+        self.old_bmp = HGDIOBJ::default();
+        self.width = 0;
+        self.height = 0;
+        self.bits_ptr = std::ptr::null_mut();
+    }
+
+    fn ensure_allocated(&mut self, screen_dc: HDC, width: i32, height: i32) -> bool {
+        if self.width == width
+            && self.height == height
+            && !self.mem_dc.is_invalid()
+            && !self.bitmap.is_invalid()
+            && !self.bits_ptr.is_null()
+        {
+            return true;
+        }
+
+        self.release();
+
+        // SAFETY: Creates a memory DC and top-down 32bpp DIB section matching validated dimensions.
+        // Cleans up partial allocations on any failure.
+        unsafe {
+            let mem_dc = match CreateCompatibleDC(screen_dc) {
+                dc if !dc.is_invalid() => dc,
+                _ => return false,
+            };
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height, // Top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [windows::Win32::Graphics::Gdi::RGBQUAD::default()],
+            };
+
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bitmap = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) if !b.is_invalid() && !bits.is_null() => b,
+                Ok(b) => {
+                    if !b.is_invalid() {
+                        let _ = DeleteObject(b);
+                    }
+                    let _ = DeleteDC(mem_dc);
+                    return false;
+                }
+                Err(_) => {
+                    let _ = DeleteDC(mem_dc);
+                    return false;
+                }
+            };
+
+            let old_bmp = SelectObject(mem_dc, bitmap);
+            self.mem_dc = mem_dc;
+            self.bitmap = bitmap;
+            self.old_bmp = old_bmp;
+            self.width = width;
+            self.height = height;
+            self.bits_ptr = bits as *mut u8;
+            true
+        }
+    }
+
+    pub(crate) fn blit(
+        &mut self,
+        hwnd: HWND,
+        buf: &PixelBuffer,
+        alpha: u8,
+        dst_pos: Option<(i32, i32)>,
+    ) {
+        let Some((width_i32, height_i32, byte_len)) = validate_pixel_buffer(buf) else {
+            return;
+        };
+
+        // SAFETY: Validates PixelBuffer before copying into the matching DIB allocation,
+        // updates the layered window, and releases the temporary screen DC in all paths.
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return;
+            }
+
+            if !self.ensure_allocated(screen_dc, width_i32, height_i32) {
+                ReleaseDC(None, screen_dc);
+                return;
+            }
+
+            std::ptr::copy_nonoverlapping(buf.data.as_ptr() as *const u8, self.bits_ptr, byte_len);
+
+            let pt_src = POINT { x: 0, y: 0 };
+            let sz = SIZE {
+                cx: width_i32,
+                cy: height_i32,
+            };
+
+            let blend = BLENDFUNCTION {
+                BlendOp: 0, // AC_SRC_OVER
+                BlendFlags: 0,
+                SourceConstantAlpha: alpha,
+                AlphaFormat: 1, // AC_SRC_ALPHA
+            };
+
+            let pt_dst = dst_pos.map(|(x, y)| POINT { x, y });
+            let ppt_dst = pt_dst.as_ref().map(|p| p as *const POINT);
+
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                ppt_dst,
+                Some(&sz),
+                self.mem_dc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+
+            ReleaseDC(None, screen_dc);
+        }
+    }
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 pub struct OverlayWindow {
     hwnd: HWND,
     width: i32,
@@ -62,6 +240,7 @@ pub struct OverlayWindow {
     target_pos: (i32, i32),
     start_y: i32,
     cached_buf: Option<PixelBuffer>,
+    surface: LayeredSurface,
 }
 
 // SAFETY: Win32 HWND handles are thread-safe identifiers across threads.
@@ -144,6 +323,7 @@ impl OverlayWindow {
                 target_pos: (0, 0),
                 start_y: 0,
                 cached_buf: None,
+                surface: LayeredSurface::new(),
             })
         }
     }
@@ -271,7 +451,8 @@ impl OverlayWindow {
         }
 
         if let Some(ref buf) = self.cached_buf {
-            self.update_surface(buf, 255, Some(self.target_pos));
+            self.surface
+                .blit(self.hwnd, buf, 255, Some(self.target_pos));
         }
 
         unsafe {
@@ -399,116 +580,13 @@ impl OverlayWindow {
         };
 
         if let Some(ref buf) = self.cached_buf {
-            self.update_surface(buf, alpha, Some((self.target_pos.0, y)));
-        }
-
-        // SAFETY: self.hwnd is valid; SetWindowPos repositions overlay on screen without taking input focus.
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                self.target_pos.0,
-                y,
-                self.width,
-                self.height,
-                SWP_NOACTIVATE,
-            );
+            self.surface
+                .blit(self.hwnd, buf, alpha, Some((self.target_pos.0, y)));
         }
     }
 
-    pub fn update_surface(&self, buf: &PixelBuffer, alpha: u8, dst_pos: Option<(i32, i32)>) {
-        let Some((width_i32, height_i32, byte_len)) = validate_pixel_buffer(buf) else {
-            return;
-        };
-
-        // SAFETY: All GDI objects (screen_dc, mem_dc, bitmap, old_bmp) are created, selected,
-        // and safely deleted or released before returning. Memory copy respects exact validated bounds.
-        unsafe {
-            let screen_dc = GetDC(None);
-            if screen_dc.is_invalid() {
-                return;
-            }
-
-            let mem_dc = match CreateCompatibleDC(screen_dc) {
-                dc if !dc.is_invalid() => dc,
-                _ => {
-                    ReleaseDC(None, screen_dc);
-                    return;
-                }
-            };
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width_i32,
-                    biHeight: -height_i32, // Top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [windows::Win32::Graphics::Gdi::RGBQUAD::default()],
-            };
-
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let bitmap = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(b) if !b.is_invalid() => b,
-                _ => {
-                    let _ = DeleteDC(mem_dc);
-                    ReleaseDC(None, screen_dc);
-                    return;
-                }
-            };
-
-            if !bits.is_null() {
-                // SAFETY: validate_pixel_buffer verified byte_len == width_i32 * height_i32 * 4 == buf.data.len() * 4,
-                // matching the allocation returned by CreateDIBSection.
-                std::ptr::copy_nonoverlapping(
-                    buf.data.as_ptr() as *const u8,
-                    bits as *mut u8,
-                    byte_len,
-                );
-            }
-
-            let old_bmp = SelectObject(mem_dc, bitmap);
-
-            let pt_src = POINT { x: 0, y: 0 };
-            let sz = SIZE {
-                cx: width_i32,
-                cy: height_i32,
-            };
-
-            let blend = BLENDFUNCTION {
-                BlendOp: 0, // AC_SRC_OVER
-                BlendFlags: 0,
-                SourceConstantAlpha: alpha,
-                AlphaFormat: 1, // AC_SRC_ALPHA
-            };
-
-            let pt_dst = dst_pos.map(|(x, y)| POINT { x, y });
-            let ppt_dst = pt_dst.as_ref().map(|p| p as *const POINT);
-
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
-                screen_dc,
-                ppt_dst,
-                Some(&sz),
-                mem_dc,
-                Some(&pt_src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-
-            SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(bitmap);
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(None, screen_dc);
-        }
+    pub fn update_surface(&mut self, buf: &PixelBuffer, alpha: u8, dst_pos: Option<(i32, i32)>) {
+        self.surface.blit(self.hwnd, buf, alpha, dst_pos);
     }
 }
 

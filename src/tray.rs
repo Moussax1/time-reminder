@@ -203,6 +203,10 @@ impl TrayIcon {
     }
 
     pub fn show_menu(&self, hwnd: HWND, active_interval: u32) -> u32 {
+        self.show_menu_with_hotkey(hwnd, active_interval, "Alt+T")
+    }
+
+    pub fn show_menu_with_hotkey(&self, hwnd: HWND, active_interval: u32, hotkey: &str) -> u32 {
         enable_dark_mode_menu();
         // SAFETY: Creates popup context menu, attaches items, displays it at current mouse coordinates,
         // and destroys the menu upon return to prevent handle leakage.
@@ -249,11 +253,20 @@ impl TrayIcon {
 
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_SETTINGS as usize, w!("Settings..."));
+            let hotkey_text = if hotkey.trim().is_empty() {
+                "Alt+T"
+            } else {
+                hotkey.trim()
+            };
+            let test_notif_label: Vec<u16> = format!("Test Notification ({})", hotkey_text)
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let _ = AppendMenuW(
                 hmenu,
                 MF_STRING,
                 CMD_TEST_NOTIF as usize,
-                w!("Test Notification (Alt+T)"),
+                windows::core::PCWSTR(test_notif_label.as_ptr()),
             );
             let _ = AppendMenuW(
                 hmenu,
